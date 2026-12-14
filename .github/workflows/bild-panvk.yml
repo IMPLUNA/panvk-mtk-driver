@@ -1,6 +1,12 @@
 name: Build PanVK MTK Driver
 
 on:
+  push:
+    branches: [codex/panvk-release]
+    paths:
+      - .github/workflows/bild-panvk.yml
+      - patches/panvk_mtk.patch
+      - build.sh
   workflow_dispatch:
     inputs:
       mode:
@@ -21,20 +27,34 @@ concurrency:
 
 jobs:
   build:
-    name: Build PanVK (${{ inputs.mode }})
+    name: Build PanVK (${{ inputs.mode || 'release' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
       LLVM_VERSION: "18"
       MESA_FORK_URL: https://github.com/funnymdzz/mesa.git
-      MESA_COMMIT: 6598829019c
+      MESA_COMMIT: 6598829019c0746aa8e473b4ae1c980cbfa6ea4b
+      BUILD_MODE: ${{ inputs.mode || 'release' }}
       NDK_VERSION: r27c
       CARGO_HOME: /home/runner/.cargo
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check patch against pinned Mesa
+        shell: bash
+        run: |
+          set -euo pipefail
+          mesa="$HOME/panvk-mtk/mesa"
+          git init -q "$mesa"
+          git -C "$mesa" fetch --depth=1 "$MESA_FORK_URL" "$MESA_COMMIT"
+          git -C "$mesa" checkout -q --detach "$MESA_COMMIT"
+          git -C "$mesa" apply --check "$GITHUB_WORKSPACE/patches/panvk_mtk.patch"
+          rm -f driver/vulkan.mali.so
 
       - name: Install build dependencies
         shell: bash
@@ -186,29 +206,11 @@ jobs:
           test -x /usr/lib/llvm-18/bin/clang
           echo "Build environment checks passed."
 
-      - name: Check Mesa patch before build
-        shell: bash
-        run: |
-          set -euxo pipefail
-
-          test -f patches/panvk_mtk.patch
-
-          echo "Checking whether the patch defines panvk_drm_stub.c:"
-          if grep -q \
-            '^diff --git a/src/panfrost/vulkan/panvk_drm_stub.c ' \
-            patches/panvk_mtk.patch; then
-            echo "Stub source is included in the patch."
-          else
-            echo "::error::panvk_drm_stub.c is referenced but its source patch is missing."
-            echo "Do not generate a guessed stub. Fix the Mesa patch against the pinned commit."
-            exit 1
-          fi
-
       - name: Build PanVK driver
         shell: bash
         run: |
           set -euxo pipefail
-          bash ./build.sh "${{ inputs.mode }}"
+          bash ./build.sh "$BUILD_MODE"
 
       - name: Verify compiled driver
         shell: bash
@@ -228,13 +230,18 @@ jobs:
 
           SONAME="$(patchelf --print-soname "$SO")"
           test "$SONAME" = "vulkan.mali.so"
+          readelf -Ws "$SO" > "$RUNNER_TEMP/panvk-symbols.txt"
+          if grep -Eq 'UND[[:space:]]+drmCloseBufferHandle(@|$)' "$RUNNER_TEMP/panvk-symbols.txt"; then
+            echo "::error::Driver requires drmCloseBufferHandle from the device libdrm"
+            exit 1
+          fi
 
           sha256sum "$SO"
 
       - name: Upload compiled driver
         uses: actions/upload-artifact@v4
         with:
-          name: panvk-mtk-${{ inputs.mode }}-${{ github.sha }}
+          name: panvk-mtk-${{ env.BUILD_MODE }}-${{ github.sha }}
           path: driver/vulkan.mali.so
           if-no-files-found: error
           retention-days: 14
@@ -246,7 +253,7 @@ jobs:
           {
             echo '## PanVK MTK build succeeded'
             echo
-            echo "- Mode: ${{ inputs.mode }}"
+            echo "- Mode: $BUILD_MODE"
             echo "- Mesa commit: $MESA_COMMIT"
             echo "- NDK: $NDK_VERSION"
             echo "- Meson: $(meson --version)"
